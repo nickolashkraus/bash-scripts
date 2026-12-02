@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Register the HTTP MCP servers for the selected Codex account.
+set -euo pipefail
+
+usage() { echo "usage: codex-enable-mcps [fh|personal]"; }
+if (( $# > 1 )); then usage >&2; exit 2; fi
+case ${1:-fh} in
+  fh) export CODEX_HOME="$HOME/.codex-fh" ;;
+  personal) export CODEX_HOME="$HOME/.codex" ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+umask 077
+config="$CODEX_HOME/config.toml"
+servers=$(codex mcp list --json | jq -ces '
+  if length == 1 and (.[0] | type == "array" and all(.[]; (.name | type) == "string"))
+  then .[0] else error("expected one array of named MCP servers") end
+')
+additions=()
+enable() {
+  local name=$1 url=$2 state
+  state=$(jq -er --arg name "$name" --arg url "$url" '
+    map(select(.name == $name))
+    | if length == 0 then "missing"
+      elif any(.[]; .enabled == true and .transport.url == $url) then "present"
+      else "conflict" end
+  ' <<< "$servers")
+  case $state in
+    present) return 0 ;;
+    missing) additions+=("$name" "$url") ;;
+    *) echo "codex-enable-mcps: review existing configuration for $name" >&2; return 1 ;;
+  esac
+}
+
+enable datadog https://mcp.us5.datadoghq.com/v1/mcp
+enable incident-io https://mcp.incident.io/mcp
+enable linear https://mcp.linear.app/mcp
+enable notion https://mcp.notion.com/mcp
+enable sentry https://mcp.sentry.dev/mcp
+if [[ ${1:-fh} == personal ]]; then
+  enable monarch https://api.monarch.com/mcp
+fi
+
+if (( ${#additions[@]} )); then
+  mkdir -p "$CODEX_HOME"
+  printf '\n[mcp_servers.%s]\nurl = "%s"\n' "${additions[@]}" >> "$config"
+fi
