@@ -206,19 +206,19 @@ function fail() {
   fi
   if [[ ${http_code} == 40[13] ]] || ((fail_streak >= 10)); then
     alerted=1
-    agent --notify "\"on-call: $1; pages are not being acked\""
+    agent --notify "\"on-call: $1; check for missed pages\""
   fi
 }
 
 # Ack a page and set `status` from a fresh read, since the respond call
-# returns no body. Fails while the page is still triggered.
+# returns no body. Only an acknowledged or resolved page is confirmed.
 function ack() {
   local _
   for _ in 1 2; do
     api POST "${API}/$1/actions/respond" '{"response":"ack"}'
     if api GET "${API}/$1"; then
-      status=$(jq -r .escalation.status <<<"${body}")
-      if [ "${status}" != "triggered" ]; then
+      if status=$(jq -ers 'select(length == 1) | .[0].escalation.status
+        | select(. == "acked" or . == "resolved")' <<<"${body}"); then
         return 0
       fi
     fi
@@ -290,7 +290,7 @@ function handle() {
 }
 
 function poll() {
-  local page query after="" next
+  local page query after="" next entries cursors=$'\n' incomplete=0
   if ! key=$(security find-generic-password -s incident-io \
     -a function-health -w 2>/dev/null); then
     http_code="401"
@@ -304,22 +304,60 @@ function poll() {
       fail "list failed (HTTP ${http_code})"
       return 1
     fi
-    next=$(jq -r '.pagination_meta.after // empty | @uri' <<<"${body}")
+    # Parse the whole response first. A process substitution hides jq's
+    # exit status, and a late parse error could otherwise appear healthy.
+    if ! entries=$(jq -cs --arg me "${ME}" '
+      def nonempty: type == "string" and length > 0;
+      def escalation:
+        if (.id | nonempty) and (.title | type == "string")
+          and (.creator | type == "object") and (.events | type == "array")
+        then . else error("incomplete escalation") end
+        | . + {paged_at: ([.events[]
+          | if (.event | nonempty) then . else error("missing event type") end
+          | select(.event == "notified_users")
+          | if (.users | type == "array") and all(.users[]; .id | nonempty)
+              and (.occurred_at | nonempty)
+            then . else error("incomplete notification") end
+          | select(any(.users[]; .id == $me)) | .occurred_at] | first)};
+      if length != 1 then error("expected one escalation list") else .[0] end
+      | if (.escalations | type) != "array"
+          or (.pagination_meta | type) != "object"
+          or (.pagination_meta.after | . != null and type != "string")
+        then error("invalid escalation list or cursor") else . end
+      | .escalations[] | try escalation catch null
+    ' <<<"${body}"); then
+      fail "invalid escalation list (HTTP ${http_code})"
+      return 1
+    fi
+    next=$(jq -r '.pagination_meta.after // empty | @uri' <<<"${body}") || {
+      fail "invalid escalation cursor"
+      return 1
+    }
+    if [[ -n ${entries} ]]; then
+      while IFS= read -r page; do
+        if [[ ${page} == null ]]; then
+          incomplete=1
+        else
+          handle "${page}"
+        fi
+      done <<<"${entries}"
+    fi
 
-    while IFS= read -r page; do
-      handle "${page}"
-    done < <(jq -c --arg me "${ME}" '
-      .escalations[]
-      | . + {paged_at: ([.events[]
-          | select(.event == "notified_users" and any(.users[]?; .id == $me))
-          | .occurred_at] | first)}' <<<"${body}")
-
-    # A cursor that does not advance would page forever.
-    [[ -n ${next} && ${next} != "${after}" ]] || break
+    [[ -n ${next} ]] || break
+    if [[ ${cursors} == *$'\n'"${next}"$'\n'* ]]; then
+      fail "escalation cursor repeated"
+      return 1
+    fi
+    cursors+=${next}$'\n'
     after=${next}
   done
 
-  # A poll counts as a success only once every page is read.
+  if ((incomplete)); then
+    fail "incomplete escalation in list"
+    return 1
+  fi
+
+  # A poll counts as a success only once every escalation is read.
   fail_streak=0
   alerted=0
   now >"${STATE}/heartbeat"
