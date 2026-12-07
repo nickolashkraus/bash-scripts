@@ -75,7 +75,21 @@ for f in "${repo_dir}"/*; do
   # Skip if file is install script itself.
   [ "$(basename "${f}")" = "install" ] && continue
   # The loop body runs in this shell, so the counter survives the iteration.
-  if ! ln -sfn "${f}" "${HOME}/bin/$(basename "${f}")"; then
+  destination="${HOME}/bin/${f##*/}"
+  if [ -L "${destination}" ] && [[ "${destination}" -ef "${f}" ]]; then
+    continue
+  fi
+  if [ -e "${destination}" ] || [ -L "${destination}" ]; then
+    echo "install: ${destination} already exists" >&2
+    failures=$((failures + 1))
+    continue
+  fi
+  # Pass the parent directory so a concurrent directory at the final name
+  # cannot be mistaken for the directory in which ln should create a link.
+  if ! ln -s "${f}" "${HOME}/bin/"; then
+    if [ -L "${destination}" ] && [[ "${destination}" -ef "${f}" ]]; then
+      continue
+    fi
     echo "install: could not link $(basename "${f}")" >&2
     failures=$((failures + 1))
   fi
