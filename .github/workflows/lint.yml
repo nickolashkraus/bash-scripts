@@ -36,3 +36,24 @@ jobs:
         run: "shfmt -f . | xargs shellcheck"
       - name: Check formatting
         run: shfmt -i 2 -ci -d .
+
+  behavior:
+    name: Behavioral tests (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Codex for isolated MCP config tests
+        run: |
+          npm install --prefix "${RUNNER_TEMP}/test-tools" --no-audit --no-fund @openai/codex@0.174.0
+          echo "${RUNNER_TEMP}/test-tools/node_modules/.bin" >>"${GITHUB_PATH}"
+      - name: Test with system Bash
+        run: /bin/bash tests/run.sh
+      - name: Test with Homebrew Bash
+        if: runner.os == 'macOS'
+        run: |
+          brew list bash >/dev/null 2>&1 || brew install bash
+          "$(brew --prefix bash)/bin/bash" tests/run.sh
