@@ -6,7 +6,7 @@
 #   branch is a peer worktree directory.
 #
 #   The original clone is deleted unless it holds something the conversion
-#   does not copy: ignored files, stash entries, local tags, hooks, local
+#   does not copy: ignored files, stash entries, local tags and refs, hooks, local
 #   config, linked worktrees, submodules, LFS objects or .git/info/exclude
 #   patterns. Then it is kept beside the new layout as REPO-worktree-tmp-PID
 #   and the script lists what it holds. A local user.name and user.email are
@@ -97,15 +97,19 @@ repo_parent=$(dirname "${repo_abs}")
 repo_name=$(basename "${repo_abs}")
 
 # Check for uncommitted changes.
-if [ -n "$(git status --porcelain)" ]; then
+changes=$(git status --porcelain) || exit 1
+if [ -n "${changes}" ]; then
   echo "git-worktree-init: uncommitted changes; commit or stash first" >&2
   exit 1
 fi
 
 # Check for unpushed commits.
-unpushed=$(git log --branches --not --remotes --oneline 2>/dev/null)
+unpushed=$(git rev-list --max-count=1 HEAD --branches --not --remotes=origin) || {
+  echo "git-worktree-init: could not check for unpublished commits" >&2
+  exit 1
+}
 if [ -n "${unpushed}" ]; then
-  echo "git-worktree-init: unpushed commits; push all branches first" >&2
+  echo "git-worktree-init: unpublished commits; publish or save them first" >&2
   exit 1
 fi
 
@@ -173,6 +177,19 @@ git -C "${default_branch}" branch -u "origin/${default_branch}" >/dev/null 2>&1 
 orig="${repo_parent}/${tmp}"
 new="${repo_parent}/${repo_name}"
 
+# Remote-tracking refs in the original can be stale after a force-push or
+# branch deletion. Check reachability in the clone that will actually remain.
+original_head=$(git -C "${orig}" rev-parse HEAD) || restore "cannot read original HEAD"
+branch_tips=$(git -C "${orig}" for-each-ref --format='%(objectname)' refs/heads) ||
+  restore "cannot read original branches"
+while IFS= read -r tip; do
+  [ -n "${tip}" ] || continue
+  published=$(git for-each-ref --count=1 --contains "${tip}" --format='%(refname)' refs/remotes/origin) ||
+    restore "cannot verify original commit ${tip}"
+  [ -n "${published}" ] || restore "original commit ${tip} is absent from origin"
+done <<<"${original_head}
+${branch_tips}"
+
 # Every worktree shares the bare repository's config, so give it the identity
 # set on the original (git-config-all sets one on every clone it visits).
 for key in user.name user.email; do
@@ -199,11 +216,18 @@ function held() (
       print "ignored: " $0
     }' || echo "unchecked: ignored files"
   git stash list | sed 's/^/stash: /' || echo "unchecked: stash"
-  git for-each-ref --format='%(refname) %(objectname)' refs/tags |
+  # Notes and custom refs can be the only names for local objects. Keep the
+  # original if their exact names and values did not survive cloning.
+  git for-each-ref --format='%(refname) %(objectname)' |
     while read -r ref sha; do
+      case ${ref} in
+        refs/heads/* | refs/remotes/* | refs/stash) continue ;;
+        refs/tags/*) label="tag: ${ref#refs/tags/}" ;;
+        *) label="ref: ${ref}" ;;
+      esac
       [ "$(git -C "${new}" rev-parse -q --verify "${ref}")" = "${sha}" ] ||
-        echo "tag: ${ref#refs/tags/}"
-    done || echo "unchecked: tags"
+        echo "${label}"
+    done || echo "unchecked: local refs"
   if [ -d .git/hooks ]; then
     find .git/hooks -type f ! -name '*.sample' | sed 's#.*/#hook: #' ||
       echo "unchecked: hooks"
@@ -229,7 +253,7 @@ function held() (
 
 echo -e "${green}Converted ${repo_name} to bare clone with '${default_branch}' worktree.${reset}"
 
-left=$(held)
+left=$(held) || left+=" unchecked: original clone"
 if [ -z "${left}" ]; then
   rm -rf "${orig}"
 else
