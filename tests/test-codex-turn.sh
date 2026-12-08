@@ -55,6 +55,10 @@ echo '› Ask Codex to do anything' >screen
 # The pane resolves to the newest thread of its name; quoted event names and
 # child turns are ignored.
 [[ $("${REPO}/codex-turn" state %1) == 'working t2' ]]
+# Mid-turn, Codex prefixes a spinner glyph to the title.
+echo '⠇ issues | master' >title
+[[ $("${REPO}/codex-turn" state %1) == 'working t2' ]]
+echo 'issues | master' >title
 [[ $("${REPO}/codex-turn" wait %1 t1 0) == $'STATUS: done\nline two' ]]
 
 # A running turn times out; an unknown turn is an error.

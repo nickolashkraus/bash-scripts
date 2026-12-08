@@ -13,8 +13,8 @@
 #   nowhere else.
 #
 #   The pane is matched to its session by name: the first field of the pane
-#   title (`issues | master`) against the newest thread of that name in
-#   ~/.codex/session_index.jsonl.
+#   title (`issues | master`, or `⠇ issues | master` mid-turn) against the
+#   newest thread of that name in ~/.codex/session_index.jsonl.
 #
 #   Environment:
 #     CODEX_HOME            Codex's home (default ~/.codex)
@@ -94,6 +94,10 @@ function rollout() {
   [[ ${command} == codex ]] || die "pane ${pane} runs ${command}, not codex"
   title=$(tmux display-message -p -t "${pane}" '#{pane_title}')
   name=${title%% | *}
+  # A running turn prefixes a spinner glyph (`⠇ issues | master`).
+  if [[ ${name} == *' '* && ! ${name%% *} =~ [[:alnum:]] ]]; then
+    name=${name#* }
+  fi
   id=$(jq -r --arg name "${name}" 'select(.thread_name == $name) | .id' \
     "${home}/session_index.jsonl" | tail -1)
   [[ -n ${id} ]] || die "no Codex thread named '${name}' (pane title '${title}')"
