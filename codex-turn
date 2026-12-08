@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+#
+# DESCRIPTION
+#   Send a message to a Codex session in a tmux pane and wait for its reply
+#   without reading the screen.
+#
+#   Codex appends each turn to its session file under ~/.codex/sessions:
+#   `task_started` when a turn begins, then `task_complete` (carrying the
+#   turn's final message) or `turn_aborted` when it ends. `send` and `wait`
+#   read those events, so a quoted "Worked for", a line scrolled out of the
+#   pane or a slow repaint cannot end a wait early or late. The screen is
+#   read for one thing only: an unsent draft in the prompt, which lives
+#   nowhere else.
+#
+#   The pane is matched to its session by name: the first field of the pane
+#   title (`issues | master`) against the newest thread of that name in
+#   ~/.codex/session_index.jsonl.
+#
+#   Environment:
+#     CODEX_HOME            Codex's home (default ~/.codex)
+#     CODEX_TURN_ROLLOUT    Read this session file instead of resolving one
+#
+# USAGE
+#   codex-turn send PANE MESSAGE
+#   codex-turn wait PANE TURN_ID [TIMEOUT]
+#   codex-turn ask PANE MESSAGE [TIMEOUT]
+#   codex-turn state PANE
+#
+# ARGUMENTS
+#   PANE       tmux pane ID (e.g., %36)
+#   MESSAGE    Text to submit at the prompt
+#   TURN_ID    The turn ID that `send` printed
+#   TIMEOUT    Seconds to wait (default 5400)
+#
+# OPTIONS
+#   -h, --help    Show this help message
+#
+# EXIT STATUS
+#   0    send: the turn started (prints its ID); wait: the turn completed
+#        (prints its final message); state: prints `idle` or `working`
+#        and the last turn ID
+#   1    Usage or lookup error
+#   2    send: the session is mid-turn or the prompt holds a draft;
+#        wait: timed out
+#   3    wait: the turn was interrupted
+#
+# EXAMPLES
+#   turn=$(codex-turn send %36 "Claude (issues) to Codex: ...")
+#   codex-turn wait %36 "${turn}" >reply.md
+#   codex-turn ask %36 "Claude (issues) to Codex: ..." 3600
+
+set -euo pipefail
+
+PLACEHOLDER='› Ask Codex to do anything'
+
+# Print usage information.
+function usage() {
+  echo "usage: codex-turn send PANE MESSAGE"
+  echo "       codex-turn wait PANE TURN_ID [TIMEOUT]"
+  echo "       codex-turn ask PANE MESSAGE [TIMEOUT]"
+  echo "       codex-turn state PANE"
+  echo ""
+  echo "Arguments:"
+  echo "  PANE       tmux pane ID (e.g., %36)"
+  echo "  MESSAGE    Text to submit at the prompt"
+  echo "  TURN_ID    The turn ID that send printed"
+  echo "  TIMEOUT    Seconds to wait (default 5400)"
+  echo ""
+  echo "Options:"
+  echo "  -h, --help    Show this help message"
+  echo ""
+}
+
+function bad_usage() {
+  usage >&2
+  exit 1
+}
+
+function die() {
+  echo "codex-turn: $1" >&2
+  exit "${2:-1}"
+}
+
+# Print the session file of the Codex thread running in the pane.
+function rollout() {
+  local pane=$1 home command title name id file
+  if [[ -n ${CODEX_TURN_ROLLOUT:-} ]]; then
+    echo "${CODEX_TURN_ROLLOUT}"
+    return
+  fi
+  home=${CODEX_HOME:-${HOME}/.codex}
+  command=$(tmux display-message -p -t "${pane}" '#{pane_current_command}') ||
+    die "no tmux pane ${pane}"
+  [[ ${command} == codex ]] || die "pane ${pane} runs ${command}, not codex"
+  title=$(tmux display-message -p -t "${pane}" '#{pane_title}')
+  name=${title%% | *}
+  id=$(jq -r --arg name "${name}" 'select(.thread_name == $name) | .id' \
+    "${home}/session_index.jsonl" | tail -1)
+  [[ -n ${id} ]] || die "no Codex thread named '${name}' (pane title '${title}')"
+  file=$(find "${home}/sessions" -name "rollout-*-${id}.jsonl" | sort | tail -1)
+  [[ -n ${file} ]] || die "no session file for thread ${id}"
+  echo "${file}"
+}
+
+# Print the top-level turn boundaries as one JSON array, oldest first. The
+# grep keeps jq off the tool output that makes up most of the file; jq then
+# drops any line that only quotes an event name.
+function boundaries() {
+  { grep -E '"(task_started|task_complete|turn_aborted)"' "$1" || true; } | jq -cs '
+    map(select(.type == "event_msg") | .payload
+      | select(.type == "task_started" or .type == "task_complete"
+          or .type == "turn_aborted")
+      | select((.root_turn_id // .turn_id) == .turn_id))'
+}
+
+# Print `idle` or `working`, then the ID of the last turn that started.
+function state_of() {
+  boundaries "$1" | jq -r '
+    (map(select(.type == "task_started")) | last | .turn_id // "") as $turn
+    | if (last | .type) == "task_started" then "working \($turn)"
+      else "idle \($turn)" end'
+}
+
+function send() {
+  local pane=$1 message=$2 file status before turn i
+  file=$(rollout "${pane}")
+  read -r status before < <(state_of "${file}")
+  [[ ${status} == idle ]] || die "${pane} is mid-turn (${before})" 2
+  grep -qF "${PLACEHOLDER}" < <(tmux capture-pane -p -t "${pane}") ||
+    die "the prompt in ${pane} holds a draft or is not a Codex prompt" 2
+  tmux send-keys -t "${pane}" -l "${message}"
+  sleep 0.7
+  tmux send-keys -t "${pane}" Enter
+  for i in $(seq 1 40); do
+    sleep 0.5
+    read -r _ turn < <(state_of "${file}")
+    if [[ -n ${turn} && ${turn} != "${before}" ]]; then
+      echo "${turn}"
+      return 0
+    fi
+    # Codex can swallow the Enter that follows a long paste.
+    if ((i == 6)); then
+      tmux send-keys -t "${pane}" Enter
+    fi
+  done
+  die "typed into ${pane}, but no turn started in 20 seconds"
+}
+
+# Print `running`, `complete`, `aborted` or `unknown` for the turn, then its
+# final message when complete. A later top-level turn starting means this
+# one ended without an event, which counts as aborted.
+function outcome() {
+  boundaries "$1" | jq -r --arg turn "$2" '
+    (map(.type == "task_started" and .turn_id == $turn) | index(true)) as $i
+    | if $i == null then "unknown"
+      else .[$i + 1:]
+        | map(select(.turn_id == $turn or .type == "task_started")) | first
+        | if . == null then "running"
+          elif .type == "task_complete" and .turn_id == $turn
+          then "complete\n\(.last_agent_message // "")"
+          else "aborted" end
+      end'
+}
+
+function wait_for() {
+  local pane=$1 turn=$2 timeout=${3:-5400} file deadline result
+  file=$(rollout "${pane}")
+  deadline=$((SECONDS + timeout))
+  while :; do
+    result=$(outcome "${file}" "${turn}")
+    case ${result%%$'\n'*} in
+      complete)
+        printf '%s\n' "${result#complete$'\n'}"
+        return 0
+        ;;
+      aborted) die "turn ${turn} was interrupted" 3 ;;
+      unknown) die "no turn ${turn} in ${file}" ;;
+    esac
+    ((SECONDS < deadline)) || die "turn ${turn} still running after ${timeout}s" 2
+    sleep 5
+  done
+}
+
+function main() {
+  case ${1:-} in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    send)
+      (($# == 3)) || bad_usage
+      send "$2" "$3"
+      ;;
+    wait)
+      (($# == 3 || $# == 4)) || bad_usage
+      wait_for "$2" "$3" "${4:-5400}"
+      ;;
+    ask)
+      (($# == 3 || $# == 4)) || bad_usage
+      local turn
+      turn=$(send "$2" "$3")
+      wait_for "$2" "${turn}" "${4:-5400}"
+      ;;
+    state)
+      (($# == 2)) || bad_usage
+      local file
+      file=$(rollout "$2")
+      state_of "${file}"
+      ;;
+    *) bad_usage ;;
+  esac
+}
+
+main "$@"
