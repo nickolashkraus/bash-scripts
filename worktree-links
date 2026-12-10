@@ -189,7 +189,13 @@ for scan in "${SCAN_DIRS[@]}"; do
       # Skip the bare repository's own entry; it has no checkout.
       [ "${path}" = "${repo}" ] && continue
       [ -d "${path}" ] || continue
-      key=$(worktree_key "$(basename "${path}")")
+      base=$(basename "${path}")
+      key=$(worktree_key "${base}")
+      # A hyphenated short name fills both segments the key keeps, so
+      # `agent-os-v2` would read as `agent-os-agent-os`. Key on the rest.
+      if [ "${key}" = "${short}" ] && [[ "${base}" == "${short}-"* ]]; then
+        key=$(worktree_key "${base#"${short}"-}")
+      fi
       # A branch already named after its repo would stutter, as in
       # `admin-admin-coupon`.
       key="${key#"${short}"-}"
